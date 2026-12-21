@@ -80,6 +80,7 @@ export function createMapView(container, stickerData, { onExit, onEnter, onMarke
   let active = false;
   let entering = false; // guards the exit check during the entry fly-in
   let hideTimer = null;
+  let shownAt = 0;
   const markersByIndex = new Map();
   let highlightedIndex = null;
 
@@ -139,8 +140,8 @@ export function createMapView(container, stickerData, { onExit, onEnter, onMarke
     const pinIcon = L.icon({
       iconUrl: CONFIG.paths.mapPointer,
       iconSize: [34, 34],
-      iconAnchor: [17, 0],
-      popupAnchor: [0, -60]
+      iconAnchor: [17, 34], // tip of the pin (bottom centre); styles.css map-pin-bounce relies on 34
+      popupAnchor: [0, -34]
     });
 
     stickerData.forEach((sticker, index) => {
@@ -160,16 +161,25 @@ export function createMapView(container, stickerData, { onExit, onEnter, onMarke
       markersByIndex.set(index, marker);
     });
 
+    // Tapping empty map closes the popup and drops the selection
+    map.on('click', () => {
+      setHighlight(null);
+      onMarkerSelect?.(null);
+    });
+
     // Zooming back out to world level returns to the globe
     map.on('zoomend', () => {
       if (!entering && active && map.getZoom() <= EXIT_ZOOM) hide();
     });
   }
 
-  async function show(lat, lng) {
+  // index: sticker that is already selected on the globe, or null
+  async function show(lat, lng, index = null) {
     if (active) return;
     active = true;
     entering = true;
+    shownAt = performance.now();
+    setHighlight(index);
     clearTimeout(hideTimer);
 
     overlay.classList.remove('hidden');
@@ -191,7 +201,8 @@ export function createMapView(container, stickerData, { onExit, onEnter, onMarke
     map.invalidateSize();
     try {
       map.setView([lat, lng], ENTRY_START_ZOOM, { animate: false });
-      map.flyTo([lat, lng], ENTRY_ZOOM, { duration: 1.8 });
+      if (markersByIndex.has(index)) flyFocus(index);
+      else map.flyTo([lat, lng], ENTRY_ZOOM, { duration: 1.8 });
       map.once('moveend', () => { entering = false; });
     } catch {
       map.setView([lat, lng], ENTRY_ZOOM, { animate: false });
@@ -203,11 +214,12 @@ export function createMapView(container, stickerData, { onExit, onEnter, onMarke
     if (!active) return;
     active = false;
     entering = false;
+    const selected = highlightedIndex;
     setHighlight(null);
     map?.closePopup();
     overlay.classList.remove('visible');
     hideTimer = setTimeout(() => overlay.classList.add('hidden'), 750);
-    onExit?.();
+    onExit?.(selected);
   }
 
   overlay.querySelector('#map-exit').addEventListener('click', hide);
@@ -219,6 +231,8 @@ export function createMapView(container, stickerData, { onExit, onEnter, onMarke
     show,
     hide,
     isActive: () => active,
+    // True once the 0.7s fade-in is over and the globe is fully hidden
+    isCovering: () => active && performance.now() - shownAt > 800,
     focusSticker: flyFocus
   };
 }

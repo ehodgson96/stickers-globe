@@ -48,17 +48,14 @@ export function createMarkers(
     markers.push(sprite);
   });
 
-  function isFromPopout(e) {
-    return e.target && e.target.closest && e.target.closest('#sticker-popout');
-  }
-  function isFromSettings(e) {
-    return e.target && e.target.closest && e.target.closest('#settings-panel, #settings-cog');
+  // Clicks on UI that sits on top of the globe are not globe clicks
+  function isFromOverlay(e) {
+    return e.target?.closest?.('#sticker-popout, #settings-panel, #map-view, button');
   }
 
   const raycaster = new THREE.Raycaster();
   const mouse = new THREE.Vector2();
-  let isDragging = false;
-  let touchStartTime = 0;
+  const pressPos = { x: 0, y: 0 };
 
   // Reused each frame to avoid per-frame allocations
   const _invGlobe  = new THREE.Matrix4();
@@ -102,33 +99,28 @@ export function createMarkers(
     mouse.y = -((clientY - rect.top)  / rect.height) *  2 + 1;
     raycaster.setFromCamera(mouse, camera);
 
-    const globeHits = raycaster.intersectObject(globe, false);
-    const globeDist = globeHits.length > 0 ? globeHits[0].distance : Infinity;
-
-    const intersects = raycaster.intersectObjects(markers, true);
-    if (intersects.length === 0) return null;
-
-    const hit = intersects[0];
-    if (!hit.object.userData.isMoonMarker && hit.distance > globeDist) return null;
-
-    return hit.object.userData.index;
+    // No globe-distance test: pins are upright billboards, so in the southern half
+    // they lean "into" the globe yet are drawn over it. updateScales already
+    // shrinks pins behind the globe to 0; skip those instead.
+    const hit = raycaster.intersectObjects(markers, false)
+      .find((h) => h.object.userData.scaleAnim > 0);
+    return hit ? hit.object.userData.index : null;
   }
 
+  // Capture phase, so presses on child elements are recorded too
+  container.addEventListener('pointerdown', (e) => {
+    if (!e.isPrimary) return;
+    pressPos.x = e.clientX;
+    pressPos.y = e.clientY;
+  }, true);
+
+  // Taps arrive here as well: browsers fire 'click' after a touch tap
   container.addEventListener('click', (e) => {
-    if (isDragging || isFromPopout(e) || isFromSettings(e)) return;
+    if (isFromOverlay(e)) return;
+    // The click that ends a drag is not a selection
+    if (Math.hypot(e.clientX - pressPos.x, e.clientY - pressPos.y) > CONFIG.orbit.clickSlop) return;
     const rect  = container.getBoundingClientRect();
     const index = handleSelection(e.clientX, e.clientY, rect);
-    onMarkerClick(index);
-  });
-
-  container.addEventListener('touchstart', () => { touchStartTime = Date.now(); });
-
-  container.addEventListener('touchend', (e) => {
-    if (isFromPopout(e) || isFromSettings(e)) return;
-    if (Date.now() - touchStartTime > 300 || e.touches.length > 0) return;
-    const rect  = container.getBoundingClientRect();
-    const touch = e.changedTouches[0];
-    const index = handleSelection(touch.clientX, touch.clientY, rect);
     onMarkerClick(index);
   });
 
@@ -372,7 +364,6 @@ export function createMarkers(
     addMoonMarker,
     addUfoMarker,
     revealMarker,
-    setDragging: (val) => (isDragging = val),
     onSelect: (callback) => (onMarkerClick = callback),
     getHovered: (clientX, clientY, rect) => handleSelection(clientX, clientY, rect),
     setVisible: (v) => {

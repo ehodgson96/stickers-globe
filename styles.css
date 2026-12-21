@@ -147,6 +147,11 @@ body {
   overflow: visible;
 }
 
+/* The globe handles its own drag and pinch */
+#globe-container > canvas {
+  touch-action: none;
+}
+
 /* ─── SIDEBAR: CRT panel look ───────────────────────────────────────── */
 .sidebar {
   width: 340px;
@@ -651,6 +656,7 @@ body {
   left: 50%;
   transform: translateX(-50%);
   z-index: 100;
+  transition: opacity 0.3s ease;
 }
 .logo img {
   height: 150px;
@@ -1337,8 +1343,8 @@ body {
 }
 
 @keyframes map-pin-bounce {
-  from { margin-top: 0; }
-  to   { margin-top: -7px; }
+  from { margin-top: -34px; }
+  to   { margin-top: -41px; }
 }
 
 /* Subtle CRT vignette over the tiles */
@@ -1368,6 +1374,7 @@ body {
   font-family: "VT323", monospace;
   font-size: 20px;
   letter-spacing: 4px;
+  white-space: nowrap;
   color: var(--green);
   text-shadow: 0 0 8px rgba(136, 255, 136, 0.5);
   background: rgba(6, 6, 8, 0.75);

@@ -6,9 +6,11 @@ export function createGlobe(scene, textureLoader, gltfLoader) {
   const vertexShader = `
     varying vec2 vUv;
     varying vec3 vNormalWorld;
+    varying vec3 vWorldPos;
     void main() {
       vUv = uv;
       vNormalWorld = normalize((modelMatrix * vec4(normal, 0.0)).xyz);
+      vWorldPos = (modelMatrix * vec4(position, 1.0)).xyz;
       gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
     }
   `;
@@ -19,46 +21,60 @@ export function createGlobe(scene, textureLoader, gltfLoader) {
     uniform vec3 uSunDirectionWorld;
     varying vec2 vUv;
     varying vec3 vNormalWorld;
+    varying vec3 vWorldPos;
 
     void main() {
       vec3 dayColor = texture2D(uDayTexture, vUv).rgb;
       vec3 nightColor = texture2D(uNightTexture, vUv).rgb;
-      float sunIntensity = dot(vNormalWorld, normalize(uSunDirectionWorld));
-      float mixFactor = smoothstep(-0.1, 0.1, sunIntensity);
-      vec3 color = mix(nightColor, dayColor, mixFactor);
+      vec3 n = normalize(vNormalWorld);
+      vec3 viewDir = normalize(cameraPosition - vWorldPos);
+      float sun = dot(n, uSunDirectionWorld);
 
-        float nightAmount = 1.0 - clamp(sunIntensity * 5.0 + 0.5, 0.0, 1.0);
-      // Extract bright parts (city lights) from night texture
+      // Sunlight: soft falloff towards the terminator, warm where it is low
+      float day = smoothstep(-0.12, 0.22, sun);
+      vec3 lit = dayColor * mix(0.45, 1.1, smoothstep(0.0, 0.8, sun));
+      lit *= mix(vec3(1.0, 0.72, 0.5), vec3(1.0), smoothstep(0.0, 0.3, sun));
+
+      // Sun glint, on water only (texels where blue clearly beats red)
+      float water = smoothstep(0.04, 0.2, dayColor.b - dayColor.r);
+      float glint = pow(max(dot(reflect(-uSunDirectionWorld, n), viewDir), 0.0), 70.0);
+      lit += vec3(1.0, 0.9, 0.75) * glint * water * 0.22;
+
+      vec3 color = mix(nightColor, lit, day);
+
+      // City lights: boost the bright parts of the night texture
+      float nightAmount = 1.0 - clamp(sun * 5.0 + 0.5, 0.0, 1.0);
       float cityMask = smoothstep(0.6, 1.0, max(max(nightColor.r, nightColor.g), nightColor.b));
-      vec3 cityLights = nightColor * cityMask * nightAmount * 2.0; // 2.0 = boost intensity
+      color += nightColor * cityMask * nightAmount * 2.0;
 
-      color += cityLights;
+      // Air: we look through more of it near the limb
+      float rim = pow(1.0 - max(dot(n, viewDir), 0.0), 3.0);
+      color = mix(color, vec3(0.3, 0.55, 1.0), rim * 0.6 * smoothstep(-0.2, 0.4, sun));
+
       gl_FragColor = vec4(color, 1.0);
     }
   `;
 
-  const sunCoronaVertexShader = `
-    varying vec3 vNormal;
-    varying vec3 vWorldPos;
+  // Sun glow on a flat disc that always faces the camera. vPos runs -1..1.
+  const sunGlowVertexShader = `
+    varying vec2 vPos;
     void main() {
-      vec4 wp   = modelMatrix * vec4(position, 1.0);
-      vWorldPos = wp.xyz;
-      vNormal   = normalize((modelMatrix * vec4(normal, 0.0)).xyz);
-      gl_Position = projectionMatrix * viewMatrix * wp;
+      vPos = uv * 2.0 - 1.0;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
     }
   `;
-  const sunCoronaFragmentShader = `
-    uniform vec3  uColor;
-    uniform float uIntensity;
-    uniform float uPower;
-    varying vec3  vNormal;
-    varying vec3  vWorldPos;
+  const sunGlowFragmentShader = `
+    uniform float uSunRadius; // sun radius as a fraction of the disc
+    varying vec2 vPos;
     void main() {
-      vec3  viewDir = normalize(cameraPosition - vWorldPos);
-      float c       = max(dot(vNormal, viewDir), 0.0);
-      float edge    = smoothstep(0.0, 0.25, c);
-      float glow    = edge * pow(1.0 - c, uPower);
-      gl_FragColor  = vec4(uColor, glow * uIntensity);
+      float d = length(vPos);
+      float h = max(d - uSunRadius, 0.0) / (1.0 - uSunRadius); // 0 at the limb, 1 at the edge
+      float corona = exp(-h * 12.0) * 0.42;
+      float halo   = exp(-h * 4.0) * 0.28;
+      float fade   = 1.0 - smoothstep(0.4, 1.0, d);
+      fade *= mix(0.1, 1.0, smoothstep(uSunRadius * 0.9, uSunRadius * 1.04, d)); // keep the surface visible
+      vec3 color   = mix(vec3(1.0, 0.45, 0.15), vec3(1.0, 0.85, 0.6), exp(-h * 8.0));
+      gl_FragColor = vec4(color, (corona + halo) * fade);
     }
   `;
 
@@ -68,7 +84,7 @@ export function createGlobe(scene, textureLoader, gltfLoader) {
   dayTexture.colorSpace = nightTexture.colorSpace = THREE.SRGBColorSpace;
 
   // Globe mesh
-  const geometry = new THREE.SphereGeometry(1, 32, 20);
+  const geometry = new THREE.SphereGeometry(1, 96, 64);
   const material = new THREE.ShaderMaterial({
     vertexShader,
     fragmentShader,
@@ -117,23 +133,23 @@ export function createGlobe(scene, textureLoader, gltfLoader) {
     return { mesh, rx: def.rx, ry: def.ry, rz: def.rz };
   });
 
+  const SUN_GLOW_SIZE = 5; // half-width of the glow disc
   const sunGlow = new THREE.Mesh(
-    new THREE.SphereGeometry(2, 32, 20),
+    new THREE.PlaneGeometry(SUN_GLOW_SIZE * 2, SUN_GLOW_SIZE * 2),
     new THREE.ShaderMaterial({
-      vertexShader: sunCoronaVertexShader,
-      fragmentShader: sunCoronaFragmentShader,
-      uniforms: {
-        uColor:     { value: new THREE.Color(0xff7722) },
-        uIntensity: { value: 0.1 },
-        uPower:     { value: 4.0 }
-      },
-      side:        THREE.FrontSide,
+      vertexShader: sunGlowVertexShader,
+      fragmentShader: sunGlowFragmentShader,
+      uniforms: { uSunRadius: { value: 1.1 / SUN_GLOW_SIZE } },
       transparent: true,
       blending:    THREE.AdditiveBlending,
       depthWrite:  false
     })
   );
   sunGlow.position.copy(sunPosition);
+  sunGlow.onBeforeRender = (_renderer, _scene, camera) => {
+    sunGlow.lookAt(camera.position);
+    sunGlow.updateMatrixWorld();
+  };
   scene.add(sunGlow);
 
   material.uniforms.uSunDirectionWorld.value.copy(sunPosition).normalize();
@@ -265,7 +281,7 @@ export function createGlobe(scene, textureLoader, gltfLoader) {
         });
       }
     },
-    sunGlow,
+    sunDirection: material.uniforms.uSunDirectionWorld.value,
     updateOrbitingModels,
     rotate: (delta) => globe.rotation.y += delta,
     get ufo() { return ufoModel; },

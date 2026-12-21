@@ -27,9 +27,11 @@ export function easeInOutQuad(t) {
   return t < 0.5 ? 2 * t * t : -1 + (4 - 2 * t) * t;
 }
 
+// Returns { token, done }: set token.cancel = true to stop the flight;
+// done resolves with the token once it finishes or is cancelled.
 export function animateOrbit(orbit, targetTheta, targetPhi, updateCallback, duration = 700) {
-  return new Promise((resolve) => {
-    const token = { cancel: false };
+  const token = { cancel: false };
+  const done = new Promise((resolve) => {
     const startTheta = orbit.theta;
     const startPhi = orbit.phi;
     const dTheta = shortestAngleDelta(startTheta, targetTheta);
@@ -48,8 +50,8 @@ export function animateOrbit(orbit, targetTheta, targetPhi, updateCallback, dura
       if (t < 1) requestAnimationFrame(step);
       else resolve(token);
     }
-    
+
     requestAnimationFrame(step);
-    return token;
   });
+  return { token, done };
 }
