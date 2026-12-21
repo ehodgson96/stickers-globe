@@ -48,11 +48,9 @@ export function createMarkers(
     markers.push(sprite);
   });
 
-  function isFromPopout(e) {
-    return e.target && e.target.closest && e.target.closest('#sticker-popout');
-  }
-  function isFromSettings(e) {
-    return e.target && e.target.closest && e.target.closest('#settings-panel, #settings-cog');
+  // Clicks on UI that sits on top of the globe are not globe clicks
+  function isFromOverlay(e) {
+    return e.target?.closest?.('#sticker-popout, #settings-panel, #map-view, button');
   }
 
   const raycaster = new THREE.Raycaster();
@@ -118,7 +116,7 @@ export function createMarkers(
 
   // Taps arrive here as well: browsers fire 'click' after a touch tap
   container.addEventListener('click', (e) => {
-    if (isFromPopout(e) || isFromSettings(e)) return;
+    if (isFromOverlay(e)) return;
     // The click that ends a drag is not a selection
     if (Math.hypot(e.clientX - pressPos.x, e.clientY - pressPos.y) > CONFIG.orbit.clickSlop) return;
     const rect  = container.getBoundingClientRect();

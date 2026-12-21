@@ -1,56 +1,52 @@
 import * as THREE from 'three';
+import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 
-export function createFeatures({ scene, globe, globeSetup }) {
+export function createFeatures({ scene, globe, renderer, sunDirection }) {
 
   // ── 3. Atmosphere Glow ─────────────────────────────────────────────────
-  // FrontSide sphere at r=1.25 — globe depth-occludes the centre, leaving
-  // only the outer halo visible.  The `edge` term fades alpha to zero as
-  // the view angle approaches the sphere silhouette, so there is no hard
-  // outer ring.
+  // Back faces of a slightly larger sphere: the globe hides the middle, so only
+  // the thin band of air around the limb shows. Brightness follows how high
+  // above the ground the view ray passes, and which side the sun is on.
   function makeAtmosphereGlow() {
-    const vShader = `
-      varying vec3 vNormal;
-      varying vec3 vWorldPos;
-      void main() {
-        vec4 wp   = modelMatrix * vec4(position, 1.0);
-        vWorldPos = wp.xyz;
-        vNormal   = normalize((modelMatrix * vec4(normal, 0.0)).xyz);
-        gl_Position = projectionMatrix * viewMatrix * wp;
-      }
-    `;
-    const fShader = `
-      uniform vec3  uColor;
-      uniform float uIntensity;
-      uniform float uPower;
-      varying vec3  vNormal;
-      varying vec3  vWorldPos;
-      void main() {
-        vec3  viewDir = normalize(cameraPosition - vWorldPos);
-        float c       = max(dot(vNormal, viewDir), 0.0);
-        // Fade to zero at the outer silhouette (c≈0) so no hard edge
-        float edge    = smoothstep(0.0, 0.25, c);
-        // Fresnel: bright near limb, transparent at centre
-        float glow    = edge * pow(1.0 - c, uPower);
-        gl_FragColor  = vec4(uColor, glow * uIntensity);
-      }
-    `;
+    const RADIUS = 1.12;
     const mesh = new THREE.Mesh(
-      new THREE.SphereGeometry(1.1, 48, 32),
+      new THREE.SphereGeometry(RADIUS, 96, 64),
       new THREE.ShaderMaterial({
-        vertexShader: vShader,
-        fragmentShader: fShader,
+        vertexShader: `
+          varying vec3 vWorldPos;
+          void main() {
+            vec4 wp = modelMatrix * vec4(position, 1.0);
+            vWorldPos = wp.xyz;
+            gl_Position = projectionMatrix * viewMatrix * wp;
+          }
+        `,
+        fragmentShader: `
+          uniform vec3  uSunDirection;
+          uniform float uIntensity;
+          uniform float uPower;
+          varying vec3  vWorldPos;
+          void main() {
+            vec3  dir     = normalize(vWorldPos - cameraPosition);
+            vec3  closest = cameraPosition + dir * max(-dot(cameraPosition, dir), 0.0);
+            float height  = clamp((length(closest) - 1.0) / ${(RADIUS - 1).toFixed(3)}, 0.0, 1.0);
+            float air     = exp(-height * uPower) * (1.0 - height);
+            float sun     = dot(normalize(closest), uSunDirection);
+            float lit     = smoothstep(-0.18, 0.5, sun);
+            vec3  color   = mix(vec3(0.9, 0.45, 0.25), vec3(0.35, 0.62, 1.0), smoothstep(-0.25, 0.2, sun));
+            gl_FragColor  = vec4(color, air * uIntensity * lit);
+          }
+        `,
         uniforms: {
-          uColor:     { value: new THREE.Color(0x3366ff) },
-          uIntensity: { value: 0.10 },
-          uPower:     { value: 8 }
+          uSunDirection: { value: sunDirection },
+          uIntensity:    { value: 0.4 },
+          uPower:        { value: 6 }
         },
-        side:        THREE.FrontSide,
+        side:        THREE.BackSide,
         transparent: true,
         blending:    THREE.AdditiveBlending,
         depthWrite:  false
       })
     );
-    mesh.visible = true;
     globe.add(mesh);
 
     return {
@@ -59,16 +55,6 @@ export function createFeatures({ scene, globe, globeSetup }) {
       getEnabled: () => mesh.visible,
       setEnabled: (v) => { mesh.visible = Boolean(v); },
       controls: [
-        {
-          id: 'scale',
-          label: 'Scale',
-          type: 'range',
-          min: 0.84,
-          max: 1.6,
-          step: 0.01,
-          get: () => mesh.scale.x,
-          set: (v) => { mesh.scale.setScalar(Number(v)); }
-        },
         {
           id: 'intensity',
           label: 'Intensity',
@@ -84,13 +70,149 @@ export function createFeatures({ scene, globe, globeSetup }) {
           label: 'Tightness',
           type: 'range',
           min: 1,
-          max: 10,
+          max: 12,
           step: 0.5,
           get: () => mesh.material.uniforms.uPower.value,
           set: (v) => { mesh.material.uniforms.uPower.value = Number(v); }
         }
       ],
       _update() {}
+    };
+  }
+
+  // ── 4. Clouds ──────────────────────────────────────────────────────────
+  // The cloud map is generated once on the GPU at startup (nothing to
+  // download), then drawn as a normal texture on a sphere just above the globe.
+  function bakeCloudTexture() {
+    const width = window.matchMedia('(max-width: 768px), (pointer: coarse)').matches ? 1024 : 2048;
+    const target = new THREE.WebGLRenderTarget(width, width / 2, {
+      depthBuffer: false,
+      generateMipmaps: true,
+      minFilter: THREE.LinearMipmapLinearFilter,
+      wrapS: THREE.RepeatWrapping,
+      anisotropy: 4
+    });
+    const quad = new FullScreenQuad(new THREE.ShaderMaterial({
+      vertexShader: `
+        varying vec2 vUv;
+        void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }
+      `,
+      fragmentShader: `
+        precision highp float;
+        varying vec2 vUv;
+
+        float hash(vec3 p) {
+          p = fract(p * 0.1031);
+          p += dot(p, p.zyx + 31.32);
+          return fract((p.x + p.y) * p.z);
+        }
+        float noise(vec3 p) {
+          vec3 i = floor(p), f = fract(p);
+          f = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x),
+                mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
+            mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x),
+                mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z);
+        }
+        float fbm(vec3 p) {
+          float sum = 0.0, amp = 0.5;
+          for (int i = 0; i < 6; i++) { sum += amp * noise(p); p = p * 2.03 + 17.0; amp *= 0.5; }
+          return sum;
+        }
+
+        void main() {
+          // Sample on the sphere, so there is no seam and no pinching at the poles
+          float lng = vUv.x * 6.2831853, lat = (vUv.y - 0.5) * 3.1415927;
+          vec3 p = vec3(cos(lat) * cos(lng), sin(lat), cos(lat) * sin(lng)) + 20.0;
+          p.y *= 1.5; // weather stretches east-west
+
+          vec3 swirl = vec3(fbm(p * 2.0), fbm(p * 2.0 + 5.2), fbm(p * 2.0 + 9.7)) - 0.5;
+          float n = fbm(p * 2.6 + swirl * 2.4) * 0.7 + fbm(p * 9.0 + swirl * 5.0) * 0.3;
+          n += 0.035 * cos(lat * 6.0); // wetter at the equator and 60 deg, drier at 30 deg
+          gl_FragColor = vec4(vec3(smoothstep(0.5, 0.74, n)), 1.0);
+        }
+      `,
+      depthTest: false,
+      depthWrite: false
+    }));
+    renderer.setRenderTarget(target);
+    quad.render(renderer);
+    renderer.setRenderTarget(null);
+    quad.material.dispose();
+    quad.dispose();
+    return target.texture;
+  }
+
+  function makeClouds() {
+    const mesh = new THREE.Mesh(
+      new THREE.SphereGeometry(1.008, 96, 64),
+      new THREE.ShaderMaterial({
+        vertexShader: `
+          varying vec2 vUv;
+          varying vec3 vNormalWorld;
+          void main() {
+            vUv = uv;
+            vNormalWorld = (modelMatrix * vec4(normal, 0.0)).xyz;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform sampler2D uClouds;
+          uniform vec3  uSunDirection;
+          uniform float uOpacity;
+          varying vec2  vUv;
+          varying vec3  vNormalWorld;
+          void main() {
+            float sun   = dot(normalize(vNormalWorld), uSunDirection);
+            float day   = smoothstep(-0.12, 0.35, sun);
+            vec3  tint  = mix(vec3(1.0, 0.68, 0.48), vec3(1.0), smoothstep(0.0, 0.35, sun));
+            vec3  color = mix(vec3(0.012, 0.016, 0.028), tint, day);
+            // Thin out as the camera comes down, so the ground stays readable
+            float near  = mix(0.25, 1.0, smoothstep(1.1, 1.7, length(cameraPosition)));
+            gl_FragColor = vec4(color, texture2D(uClouds, vUv).r * uOpacity * near * mix(0.6, 1.0, day));
+          }
+        `,
+        uniforms: {
+          uClouds:       { value: bakeCloudTexture() },
+          uSunDirection: { value: sunDirection },
+          uOpacity:      { value: 0.85 }
+        },
+        transparent: true,
+        depthWrite:  false
+      })
+    );
+    globe.add(mesh);
+    let speed = 1;
+
+    return {
+      id: 'clouds',
+      label: 'Clouds',
+      getEnabled: () => mesh.visible,
+      setEnabled: (v) => { mesh.visible = Boolean(v); },
+      controls: [
+        {
+          id: 'opacity',
+          label: 'Opacity',
+          type: 'range',
+          min: 0,
+          max: 1,
+          step: 0.05,
+          get: () => mesh.material.uniforms.uOpacity.value,
+          set: (v) => { mesh.material.uniforms.uOpacity.value = Number(v); }
+        },
+        {
+          id: 'speed',
+          label: 'Drift',
+          type: 'range',
+          min: 0,
+          max: 10,
+          step: 0.5,
+          get: () => speed,
+          set: (v) => { speed = Number(v); }
+        }
+      ],
+      _update(_time, dt) { mesh.rotation.y += dt * 0.004 * speed; }
     };
   }
 
@@ -331,6 +453,7 @@ export function createFeatures({ scene, globe, globeSetup }) {
   // ── Assemble ──────────────────────────────────────────────────────────
   const features = [
     makeAtmosphereGlow(),
+    makeClouds(),
     makeAsteroidBelt(),
     makeParallaxStars(),
     makeShootingStars()

@@ -125,7 +125,8 @@ async function init() {
   const featureSetup = createFeatures({
     scene:      sceneSetup.scene,
     globe:      globeSetup.globe,
-    globeSetup
+    renderer:   sceneSetup.renderer,
+    sunDirection: globeSetup.sunDirection
   });
   ui.settings.addFeatures([markerSetup.markerFeature, ...featureSetup.features]);
 
@@ -149,6 +150,7 @@ async function init() {
   const mapView = createMapView(container, stickerData, {
     onEnter: () => audio.playSelect(),
     onMarkerSelect: (index) => {
+      if (index === null) { deselectSticker(); return; }
       audio.playSelect();
       ui.sidebar.reveal(index);
       ui.sidebar.setActive(index);
@@ -156,13 +158,16 @@ async function init() {
       // Keep the globe's marker highlight in sync for when the user re-emerges
       markerSetup.highlightMarker(index);
     },
-    onExit: () => {
+    onExit: (index) => {
       // Pull the camera back out so the user re-emerges in orbit, not jammed
       // against the surface (which would immediately re-trigger the dive).
       sceneSetup.orbit.radius = 1.8;
       sceneSetup.velocity.theta = sceneSetup.velocity.phi = 0;
       sceneSetup.updateCamera();
       markerSetup.updateScales(sceneSetup.orbit.radius);
+      // Carry the ground-view selection back up to orbit
+      if (index === null) deselectSticker();
+      else selectSticker(index);
     }
   });
 
@@ -181,7 +186,12 @@ async function init() {
 
   function enterMapView() {
     if (mapView.isActive() || minigame.isActive()) return;
-    deselectSticker();
+    // Keep the selection if its pin is what the user is zooming in on
+    const keep = selectedPinInView() ? selectedIndex : null;
+    if (keep === null) deselectSticker();
+    cancelFlight();
+    sceneSetup.orbit.lockedMarker = null;
+    ui.popout.hide();
 
     // Lat/lng of the surface point currently under the camera, accounting
     // for globe rotation (inverse of latLngToVector3 in globe-local space).
@@ -203,7 +213,8 @@ async function init() {
       if (t < 1 && mapView.isActive()) requestAnimationFrame(push);
     })();
 
-    mapView.show(lat, lng);
+    if (keep === null) mapView.show(lat, lng);
+    else mapView.show(stickerData[keep].lat, stickerData[keep].lng, keep);
   }
 
   let preGameRadius = CONFIG.orbit.radius;
@@ -355,6 +366,15 @@ async function init() {
 
   // Selection logic
   let currentAnimation = null;
+  let selectedIndex = null;
+
+  // At dive height the screen only spans a few degrees of the globe
+  function selectedPinInView() {
+    const pin = selectedIndex === null ? null : markerSetup.markerGroup.children[selectedIndex];
+    if (!pin) return false; // nothing selected, or Moon/UFO (not on the map)
+    const angle = pin.getWorldPosition(new THREE.Vector3()).angleTo(sceneSetup.camera.position);
+    return angle < THREE.MathUtils.degToRad(6);
+  }
 
   function cancelFlight() {
     if (currentAnimation) currentAnimation.token.cancel = true;
@@ -364,6 +384,7 @@ async function init() {
     if (minigame.isActive()) return;
     cancelFlight();
     sceneSetup.orbit.lockedMarker = null;
+    selectedIndex = index;
 
     ui.sidebar.reveal(index);
     ui.sidebar.setActive(index);
@@ -418,6 +439,7 @@ async function init() {
 
   function deselectSticker() {
     cancelFlight();
+    selectedIndex = null;
     sceneSetup.orbit.lockedMarker = null;
     markerSetup.highlightMarker(null);
     ui.sidebar.setActive(null);
@@ -445,6 +467,27 @@ async function init() {
     if (mapView.isActive()) mapView.hide(); // UFO/Moon live in orbit — surface first
     selectSticker(index);
   });
+
+  // On mobile the logo sits over the globe, so fade it while they overlap
+  const logoEl = container.querySelector('.logo');
+  const mobileQuery = window.matchMedia('(max-width: 768px)');
+  let logoOpacity = 1;
+
+  function updateLogo() {
+    if (!logoEl) return;
+    let opacity = 1;
+    if (mobileQuery.matches) {
+      const halfH = container.clientHeight / 2;
+      const halfFov = THREE.MathUtils.degToRad(sceneSetup.camera.fov / 2);
+      const globeAngle = Math.asin(Math.min(1, 1 / sceneSetup.orbit.radius));
+      const globeTop = halfH * (1 - Math.tan(globeAngle) / Math.tan(halfFov));
+      const overlap = logoEl.offsetTop + logoEl.offsetHeight - globeTop;
+      opacity = THREE.MathUtils.clamp(1 - (overlap - 10) / 30, 0, 1); // 10px touch is fine
+    }
+    if (opacity === logoOpacity) return;
+    logoOpacity = opacity;
+    logoEl.style.opacity = opacity;
+  }
 
   // Animation loop
   let fpsFrames = 0;
@@ -529,6 +572,7 @@ async function init() {
     }
 
     sceneSetup.updateCamera();
+    updateLogo();
     markerSetup.updateScales(sceneSetup.orbit.radius, dt);
     markerSetup.updateSway(performance.now() / 1000);
     featureSetup.update(now / 1000, dt);
@@ -549,9 +593,12 @@ function setupControls(container, sceneSetup, markerSetup, ui, minigame, mapHook
 
   function onDragStart() {
     isDragging = true;
-    mapHooks.cancelFlight();
     velocity.theta = velocity.phi = 0;
     velocity._paused = true;
+  }
+
+  function releaseMarker() {
+    mapHooks.cancelFlight();
     orbit.lockedMarker = null;
     ui.popout.hide();
   }
@@ -578,6 +625,7 @@ function setupControls(container, sceneSetup, markerSetup, ui, minigame, mapHook
     if (isFrom(e.target, '#about-btn')) return;
     if (isFrom(e.target, '#sound-toggle')) return;
     onDragStart();
+    releaseMarker();
     previousPos = { x: e.clientX, y: e.clientY };
     lastMoveTime = performance.now();
   });
@@ -646,6 +694,9 @@ function setupControls(container, sceneSetup, markerSetup, ui, minigame, mapHook
       const touch = e.touches[0];
       // Let a tap wobble: preventDefault here would stop its click event
       if (!touchMoved && Math.hypot(touch.clientX - previousPos.x, touch.clientY - previousPos.y) <= CONFIG.orbit.clickSlop) return;
+      // Release only on a real drag: a pinch also starts with one finger, and
+      // zooming must not drop the selected pin
+      if (!touchMoved) releaseMarker();
       touchMoved = true;
       const now = performance.now();
       const deltaTime = now - lastMoveTime;
