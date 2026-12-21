@@ -80,6 +80,7 @@ export function createMapView(container, stickerData, { onExit, onEnter, onMarke
   let active = false;
   let entering = false; // guards the exit check during the entry fly-in
   let hideTimer = null;
+  let shownAt = 0;
   const markersByIndex = new Map();
   let highlightedIndex = null;
 
@@ -139,8 +140,8 @@ export function createMapView(container, stickerData, { onExit, onEnter, onMarke
     const pinIcon = L.icon({
       iconUrl: CONFIG.paths.mapPointer,
       iconSize: [34, 34],
-      iconAnchor: [17, 0],
-      popupAnchor: [0, -60]
+      iconAnchor: [17, 34], // tip of the pin (bottom centre); styles.css map-pin-bounce relies on 34
+      popupAnchor: [0, -34]
     });
 
     stickerData.forEach((sticker, index) => {
@@ -170,6 +171,7 @@ export function createMapView(container, stickerData, { onExit, onEnter, onMarke
     if (active) return;
     active = true;
     entering = true;
+    shownAt = performance.now();
     clearTimeout(hideTimer);
 
     overlay.classList.remove('hidden');
@@ -219,6 +221,8 @@ export function createMapView(container, stickerData, { onExit, onEnter, onMarke
     show,
     hide,
     isActive: () => active,
+    // True once the 0.7s fade-in is over and the globe is fully hidden
+    isCovering: () => active && performance.now() - shownAt > 800,
     focusSticker: flyFocus
   };
 }

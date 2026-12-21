@@ -147,6 +147,11 @@ body {
   overflow: visible;
 }
 
+/* The globe handles its own drag and pinch */
+#globe-container > canvas {
+  touch-action: none;
+}
+
 /* ─── SIDEBAR: CRT panel look ───────────────────────────────────────── */
 .sidebar {
   width: 340px;
@@ -1337,8 +1342,8 @@ body {
 }
 
 @keyframes map-pin-bounce {
-  from { margin-top: 0; }
-  to   { margin-top: -7px; }
+  from { margin-top: -34px; }
+  to   { margin-top: -41px; }
 }
 
 /* Subtle CRT vignette over the tiles */
