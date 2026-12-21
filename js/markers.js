@@ -101,16 +101,12 @@ export function createMarkers(
     mouse.y = -((clientY - rect.top)  / rect.height) *  2 + 1;
     raycaster.setFromCamera(mouse, camera);
 
-    const globeHits = raycaster.intersectObject(globe, false);
-    const globeDist = globeHits.length > 0 ? globeHits[0].distance : Infinity;
-
-    const intersects = raycaster.intersectObjects(markers, true);
-    if (intersects.length === 0) return null;
-
-    const hit = intersects[0];
-    if (!hit.object.userData.isMoonMarker && hit.distance > globeDist) return null;
-
-    return hit.object.userData.index;
+    // No globe-distance test: pins are upright billboards, so in the southern half
+    // they lean "into" the globe yet are drawn over it. updateScales already
+    // shrinks pins behind the globe to 0; skip those instead.
+    const hit = raycaster.intersectObjects(markers, false)
+      .find((h) => h.object.userData.scaleAnim > 0);
+    return hit ? hit.object.userData.index : null;
   }
 
   // Capture phase, so presses on child elements are recorded too
